@@ -39,6 +39,32 @@
 // VERY similar to SCTP, see RFC 4960
 
 #define TAKION_A_RWND 0x19000
+
+/*
+ * Local patch (rcvbuf): the kernel UDP receive buffer used to be TAKION_A_RWND (100 KB) — only ~50 ms of a
+ * 15 Mbit/s stream. If the receive thread stalls a bit longer (busy or thermally throttled CPU), Windows silently
+ * drops datagrams, which shows up as "FEC failed / Missing unit" and macroblocking. Ask for several MB instead;
+ * a_rwnd advertised to the console is unchanged. Falls back to smaller sizes where the OS caps it (macOS).
+ */
+#define TAKION_SOCK_RCVBUF_MAX (8 * 1024 * 1024)
+
+static int takion_set_rcvbuf(ChiakiTakion *takion)
+{
+	for(int size = TAKION_SOCK_RCVBUF_MAX; size > takion->a_rwnd; size /= 2)
+	{
+		const int val = size;
+		if(setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF, (const CHIAKI_SOCKET_BUF_TYPE)&val, sizeof(val)) == 0)
+		{
+			int got = 0;
+			socklen_t got_len = sizeof(got);
+			getsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF, (CHIAKI_SOCKET_BUF_TYPE)&got, &got_len);
+			CHIAKI_LOGI(takion->log, "Takion socket receive buffer: requested %d, got %d", size, got);
+			return 0;
+		}
+	}
+	const int rcvbuf_val = takion->a_rwnd;
+	return setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF, (const CHIAKI_SOCKET_BUF_TYPE)&rcvbuf_val, sizeof(rcvbuf_val));
+}
 #define TAKION_OUTBOUND_STREAMS 0x64
 #define TAKION_INBOUND_STREAMS 0x64
 
@@ -261,8 +287,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
 			CHIAKI_LOGE(takion->log, "Takion had problem reading extra messages from socket using PSN Connection with error: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
 			goto error_sock;
 		}
-		const int rcvbuf_val = takion->a_rwnd;
-		int r = setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF, (const CHIAKI_SOCKET_BUF_TYPE)&rcvbuf_val, sizeof(rcvbuf_val));
+		int r = takion_set_rcvbuf(takion);
 		if(r < 0)
 		{
 			CHIAKI_LOGE(takion->log, "Takion failed to setsockopt SO_RCVBUF: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
@@ -349,8 +374,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
 			ret = CHIAKI_ERR_NETWORK;
 			goto error_pipe;
 		}
-		const int rcvbuf_val = takion->a_rwnd;
-		int r = setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF, (const CHIAKI_SOCKET_BUF_TYPE)&rcvbuf_val, sizeof(rcvbuf_val));
+		int r = takion_set_rcvbuf(takion);
 		if(r < 0)
 		{
 			CHIAKI_LOGE(takion->log, "Takion failed to setsockopt SO_RCVBUF: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
@@ -1098,6 +1122,14 @@ static void *takion_thread_func(void *user)
 {
 	ChiakiTakion *takion = user;
 	chiaki_thread_set_affinity(CHIAKI_THREAD_NAME_TAKION);
+#ifdef _WIN32
+	// Local patch (priority): this thread pulls every datagram off the socket; it mostly sleeps in select(),
+	// so a higher priority only makes it win the CPU right when packets arrive.
+	if(!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST))
+		CHIAKI_LOGW(takion->log, "Takion failed to raise receive thread priority: %lu", (unsigned long)GetLastError());
+	else
+		CHIAKI_LOGI(takion->log, "Takion receive thread priority: highest");
+#endif
 
 	takion->video_queue_initialized = false;
 	takion->video_queue_head_wait_start_us = 0;
