@@ -16,6 +16,8 @@
 
 #ifdef __APPLE__
 #include <TargetConditionals.h>
+#include <pthread.h>
+#include <pthread/qos.h>
 #if TARGET_OS_OSX
 #include <CoreServices/CoreServices.h>
 #endif
@@ -44,7 +46,8 @@
  * Local patch (rcvbuf): the kernel UDP receive buffer used to be TAKION_A_RWND (100 KB) — only ~50 ms of a
  * 15 Mbit/s stream. If the receive thread stalls a bit longer (busy or thermally throttled CPU), Windows silently
  * drops datagrams, which shows up as "FEC failed / Missing unit" and macroblocking. Ask for several MB instead;
- * a_rwnd advertised to the console is unchanged. Falls back to smaller sizes where the OS caps it (macOS).
+ * a_rwnd advertised to the console is unchanged. Falls back to smaller sizes where the OS caps it (macOS: kern.ipc.maxsockbuf 8 MB → ~4 MB granted;
+ * its own default for UDP is ~770 KB, so 100 KB was well below even that).
  */
 #define TAKION_SOCK_RCVBUF_MAX (8 * 1024 * 1024)
 
@@ -1129,6 +1132,13 @@ static void *takion_thread_func(void *user)
 		CHIAKI_LOGW(takion->log, "Takion failed to raise receive thread priority: %lu", (unsigned long)GetLastError());
 	else
 		CHIAKI_LOGI(takion->log, "Takion receive thread priority: highest");
+#elif defined(__APPLE__)
+	// Same on macOS: user-interactive QoS keeps the thread on performance cores and ahead of background work.
+	int qos_err = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+	if(qos_err)
+		CHIAKI_LOGW(takion->log, "Takion failed to raise receive thread QoS: %d", qos_err);
+	else
+		CHIAKI_LOGI(takion->log, "Takion receive thread priority: user-interactive QoS");
 #endif
 
 	takion->video_queue_initialized = false;
